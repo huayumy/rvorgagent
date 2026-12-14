@@ -1,0 +1,115 @@
+#ifndef RVORG_H
+#define RVORG_H
+
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define RVORG_VERSION "0.1.0"
+#define RVORG_NAME "rvorg"
+
+#define RVORG_DATA_DIRNAME ".rvorg"
+#define RVORG_PRIVACY_FILE "privacy.txt"
+#define RVORG_CONV_DIRNAME "conversations"
+#define RVORG_DEFAULT_BASE "https://api.openai.com/v1"
+
+#define RVORG_MODEL_MAX 160
+#define RVORG_URL_MAX 512
+#define RVORG_KEY_MAX 1024
+#define RVORG_INPUT_MAX 8192
+#define RVORG_PATH_MAX 4096
+#define RVORG_ERR_MAX 1024
+
+/* 配置文件在内存中的表示。落盘时会整体加密进 privacy.txt。 */
+typedef struct {
+    char model[RVORG_MODEL_MAX];
+    char base_url[RVORG_URL_MAX];
+    char api_key[RVORG_KEY_MAX];
+} RvConfig;
+
+typedef struct {
+    char *role; /* "user" 或 "assistant" */
+    char *content;
+} RvMessage;
+
+typedef struct {
+    RvMessage *items;
+    size_t count;
+    size_t cap;
+} RvHistory;
+
+/* 一帧画面。行数不足时 rv_frame_finish 会自动补空行。 */
+typedef struct {
+    int rows;
+    int cols;
+    int row;
+} RvFrame;
+
+/* 特殊按键；普通可打印字符和 Ctrl 组合键直接返回对应字节值。 */
+#define RV_KEY_ENTER 1001
+#define RV_KEY_BACKSPACE 1002
+#define RV_KEY_UP 1003
+#define RV_KEY_DOWN 1004
+#define RV_KEY_LEFT 1005
+#define RV_KEY_RIGHT 1006
+#define RV_KEY_PAGEUP 1007
+#define RV_KEY_PAGEDOWN 1008
+#define RV_KEY_HOME 1009
+#define RV_KEY_END 1010
+#define RV_KEY_DELETE 1011
+#define RV_KEY_RESIZE 1012
+#define RV_KEY_EOF 1013
+#define RV_KEY_ESCAPE 27
+
+/* create.c */
+int rv_data_dir(char *out, size_t out_size);
+int rv_config_path(char *out, size_t out_size);
+int rv_conv_dir(char *out, size_t out_size);
+int rv_config_exists(void);
+int rv_config_load(RvConfig *cfg, char *err, size_t err_size);
+int rv_config_save(const RvConfig *cfg, char *err, size_t err_size);
+void rv_trim(char *s);
+
+/* term.c */
+int rv_term_is_tty(void);
+void rv_term_enter(void);
+void rv_term_leave(void);
+void rv_term_clear(void);
+void rv_term_size(int *rows, int *cols);
+int rv_term_read_key(void);
+void rv_frame_open(RvFrame *frame);
+void rv_frame_line(RvFrame *frame, const char *line);
+void rv_frame_finish(RvFrame *frame);
+void rv_cursor_to(int row, int col);
+void rv_hide_cursor(void);
+int rv_utf8_width(const char *s);
+size_t rv_utf8_prev(const char *s, size_t len);
+size_t rv_utf8_decode(const char *s, uint32_t *codepoint);
+int rv_codepoint_width(uint32_t codepoint);
+int rv_input_line(const char *prompt, const char *input, int masked,
+                  const char *placeholder, int cols,
+                  char *out, size_t out_size);
+void rv_sanitize(char *s);
+
+/* banner.c */
+int rv_banner_compact(int cols, int term_rows);
+int rv_banner_rows(int compact);
+void rv_banner_line(int compact, int row, char *out, size_t out_size);
+
+/* init.c */
+int rv_run_setup(RvConfig *cfg);
+
+/* api.c */
+int rv_api_chat(const RvConfig *cfg, const RvHistory *history,
+                char **reply, char **error);
+int rv_history_push(RvHistory *h, const char *role, const char *content);
+void rv_history_pop(RvHistory *h);
+void rv_history_free(RvHistory *h);
+
+/* tui.c */
+int rv_run_chat(const RvConfig *cfg);
+
+#endif /* RVORG_H */
