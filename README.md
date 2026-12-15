@@ -14,7 +14,7 @@ rvorg
   - 运行时计算并输出 `UNSAFE` 字符画
   - 显示“该软件由unsafe团队制作”“官方频道请加:@UnixRV”
   - 方向键选择模型/服务商：OpenAI、DeepSeek、通义千问、Moonshot、智谱，以及“自定义模型”
-  - 选择 OpenAI、DeepSeek、千问的预置模型后填写对应 API Key
+  - 选择预置模型后填写对应服务商的 API Key
   - 配置加密写入 `~/.rvorg/privacy.txt`
   - 安装完成后自动进入 Agent 对话
 - Agent 对话：
@@ -33,7 +33,8 @@ rvorg
   - 对话中按 `Ctrl+E`
   - 或运行 `rvorg --settings`
   - 可以单独修改模型/服务商、API 地址或 API Key，不必重新初始化
-- 对话默认只保存在内存中；按 `Ctrl+O` 才会把当前对话（包括工具调用和工具结果）写入 `~/.rvorg/conversations/`。
+  - 可以选择“加载历史对话”，递归扫描 `~/.rvorg` 下的历史对话，列出后按 Enter 加载
+- 对话默认只保存在内存中；按 `Ctrl+O` 会先要求输入对话名称，再保存为 `~/.rvorg/conversations/名称.json`（包含工具调用和工具结果）。
 - 初始化过程中 API Key 输入内容会以 `*` 显示，且终端不回显。
 - Linux 和 Termux 都提供 shell 安装脚本，安装时现场编译，不需要预打包二进制。
 
@@ -177,12 +178,26 @@ Agent 工具调用需要模型支持 OpenAI 的 tool/function calling。不同�
 - 修改模型 / 服务商
 - 修改 API 地址
 - 修改 API Key
+- 加载历史对话
 - 保存并返回
 - 取消
 
 修改 API 地址时，输入框会预填当前地址，可以直接用 `Ctrl+U` 清空后重新输入。保存后新的 API 地址立即生效，对话历史保留。
 
 如果更换模型时 API 地址也发生了变化，程序会提示填写新的 API Key；直接回车则继续使用旧 Key。
+
+### 加载历史对话
+
+在设置界面选择“加载历史对话”，`rvorg` 会递归搜索 `~/.rvorg` 下的历史对话并列出：
+
+- 新版 `<名称>.json`：完整保留消息、工具调用和工具结果
+- 旧版 `.txt`：也能列出和加载，但旧格式没有原始工具参数，加载时会把工具调用/结果转换为普通 AI 文本
+
+列表中可以按 `↑` / `↓` 选择，按 Enter 加载，按 `Ctrl+C` 返回。加载会替换当前对话并返回聊天界面。
+
+`Ctrl+O` 保存时也会提示输入名称。对话名称不能为空，不能包含 `/`、`\` 或控制字符，也不能以 `.` 开头。同名文件已存在时会自动使用 `名称-2.json`、`名称-3.json`，不会覆盖已有对话。
+
+加载历史对话会直接返回聊天；如果同时修改了模型或 API 地址，请先选择“保存并返回”保存设置，再加载历史。
 
 ### 命令行修改
 
@@ -211,8 +226,8 @@ UNSAFE 字符画
 | 按键 | 作用 |
 | --- | --- |
 | `Enter` | 发送输入框中的消息 |
-| `Ctrl+O` | 将当前对话保存到 `~/.rvorg/conversations/chat-时间.txt` |
-| `Ctrl+E` | 打开设置，修改模型 / API 地址 / API Key |
+| `Ctrl+O` | 输入名称并保存当前对话到 `~/.rvorg/conversations/名称.json` |
+| `Ctrl+E` | 打开设置，修改模型 / API 地址 / API Key，或加载历史对话 |
 | `↑` / `↓` | 向上 / 向下滚动对话 |
 | `PageUp` / `PageDown` | 翻页滚动 |
 | `Home` / `End` | 滚动到顶部 / 底部 |
@@ -229,6 +244,8 @@ UNSAFE 字符画
 - 配置目录：`~/.rvorg/`
 - 加密配置：`~/.rvorg/privacy.txt`
 - 对话保存目录：`~/.rvorg/conversations/`（只有按 `Ctrl+O` 才会创建文件）
+- 新保存对话：`~/.rvorg/conversations/<名称>.json`
+- 旧版对话：`~/.rvorg/conversations/chat-时间.txt`（仍可被历史列表发现）
 
 `privacy.txt` 中的内容不是明文，形式为：
 
@@ -255,13 +272,13 @@ api_key=...
 
 需要明确的是：这不是“输入主密码才能解密”的方案。能读取同一台设备、同一个用户目录和系统 machine-id 的人原则上可以恢复配置。它的主要目的是避免 API Key 和 API 地址以明文直接躺在磁盘上。
 
-对话保存文件包含模型名、时间和对话内容；Agent 对话还会包含工具调用和工具输出，但不包含 API Key。工具输出可能包含敏感文件内容，保存前请自行确认。
+对话保存文件包含名称、模型、创建时间、消息、工具调用和工具输出，但不包含 API Key。工具输出可能包含敏感文件内容，保存前请自行确认。
 
 ## 其他命令
 
 ```sh
 rvorg --setup       # 重新选择模型、填写 API Key
-rvorg --settings    # 修改模型 / API 地址 / API Key
+rvorg --settings    # 修改模型 / API 地址 / API Key，或加载历史对话
 rvorg --version     # 查看版本
 rvorg --help        # 查看帮助
 ```
@@ -275,10 +292,11 @@ rvorg --help        # 查看帮助
 | `create.c` | 数据目录、AES-256-GCM、privacy.txt 读写 |
 | `term.c` | 原始模式终端、按键解析、UTF-8 宽度、逐行绘制 |
 | `banner.c` | 运行时生成 UNSAFE 字符画 |
-| `init.c` | 模型/服务商选择、API Key 输入、设置界面 |
-| `tui.c` | Agent 对话界面、工具确认、上下文历史、Ctrl+O 保存 |
+| `init.c` | 模型/服务商选择、API Key 输入、设置界面、历史对话列表 |
+| `tui.c` | Agent 对话界面、工具确认、上下文历史、命名保存、Ctrl+O |
 | `api.c` | OpenAI 兼容接口、工具定义、tool_calls 解析、历史与上下文 |
 | `tools.c` | Agent 本地工具：命令、读文件、写文件、列目录 |
+| `history.c` | 对话 JSON 保存/加载、旧版文本兼容、历史对话扫描 |
 | `jsonlite.c` / `jsonlite.h` | 不依赖第三方库的小型 JSON 解析器 |
 | `install.sh` | 普通 Linux 安装脚本 |
 | `install-termux.sh` | Termux 无 root 安装脚本 |

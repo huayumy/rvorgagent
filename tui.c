@@ -38,6 +38,11 @@ typedef struct {
     int confirm_active;
     char confirm_prompt[512];
     int auto_approve;
+    int name_prompt_active;
+    char name_input[RVORG_CONV_NAME_MAX];
+    size_t name_input_len;
+    char name_prompt_error[256];
+    char conversation_name[RVORG_CONV_NAME_MAX];
 } ChatState;
 
 static void set_status(ChatState *st, int is_error, const char *fmt, ...)
@@ -333,7 +338,20 @@ static void chat_draw(ChatState *st, const RvConfig *cfg)
             rv_frame_line(&frame, "");
     }
 
-    if (st->confirm_active) {
+    if (st->name_prompt_active) {
+        if (st->name_prompt_error[0]) {
+            char clean[sizeof(st->name_prompt_error)];
+
+            snprintf(clean, sizeof(clean), "%s", st->name_prompt_error);
+            rv_sanitize(clean);
+            snprintf(line, sizeof(line), "\x1b[1;31m%s\x1b[0m", clean);
+        } else {
+            snprintf(line, sizeof(line),
+                     "\x1b[1;36m保存对话：请输入名称\x1b[0m  "
+                     "\x1b[2;37mEnter 保存  Esc 取消\x1b[0m");
+        }
+        rv_frame_line(&frame, line);
+    } else if (st->confirm_active) {
         char clean[sizeof(st->confirm_prompt)];
 
         snprintf(clean, sizeof(clean), "%s", st->confirm_prompt);
@@ -354,7 +372,7 @@ static void chat_draw(ChatState *st, const RvConfig *cfg)
         snprintf(model, sizeof(model), "%s", cfg->model);
         rv_sanitize(model);
         snprintf(line, sizeof(line),
-                 "\x1b[2;37m模型: %s · Agent%s · Ctrl+O 保存 · Ctrl+E 设置 · "
+                 "\x1b[2;37m模型: %s · Agent%s · Ctrl+O 命名保存 · Ctrl+E 设置 · "
                  "↑↓ 滚动 · Ctrl+C 退出\x1b[0m",
                  model, st->auto_approve ? "（自动允许工具）" : "");
         rv_frame_line(&frame, line);
@@ -362,13 +380,19 @@ static void chat_draw(ChatState *st, const RvConfig *cfg)
 
     draw_rule(&frame);
     input_row = frame.row + 1;
-    placeholder = st->confirm_active
-                      ? "y 允许 / n 拒绝 / a 本次会话全部允许"
-                      : CHAT_PLACEHOLDER;
-    cursor_col = rv_input_line("> ",
-                               st->confirm_active ? "" : st->input,
-                               0, placeholder, frame.cols,
-                               input_line, sizeof(input_line));
+    if (st->name_prompt_active) {
+        placeholder = "输入对话名称";
+        cursor_col = rv_input_line("> ", st->name_input, 0, placeholder,
+                                   frame.cols, input_line, sizeof(input_line));
+    } else if (st->confirm_active) {
+        placeholder = "y 允许 / n 拒绝 / a 本次会话全部允许";
+        cursor_col = rv_input_line("> ", "", 0, placeholder, frame.cols,
+                                   input_line, sizeof(input_line));
+    } else {
+        placeholder = CHAT_PLACEHOLDER;
+        cursor_col = rv_input_line("> ", st->input, 0, placeholder,
+                                   frame.cols, input_line, sizeof(input_line));
+    }
     rv_frame_line(&frame, input_line);
     rv_frame_finish(&frame);
     if (st->confirm_active)
@@ -418,127 +442,86 @@ static int chat_confirm_tool(ChatState *st, RvConfig *cfg,
     }
 }
 
-static int save_conversation(const RvConfig *cfg, const RvHistory *history,
-                             char *out_path, size_t out_path_size,
-                             char *err, size_t err_size)
+static int chat_ask_save_name(ChatState *st, const RvConfig *cfg,
+                              char *out, size_t out_size)
 {
-    char dir[RVORG_PATH_MAX];
-    char path[RVORG_PATH_MAX + 160];
-    char stamp[32];
-    char pretty_time[64];
-    time_t now;
-    struct tm tm_value;
-    int attempt;
-    int fd = -1;
-    FILE *fp = NULL;
-    size_t i;
-    int failed = 0;
+    st->name_prompt_active = 1;
+    snprintf(st->name_input, sizeof(st->name_input), "%s", st->conversation_name);
+    st->name_input_len = strlen(st->name_input);
+    st->name_prompt_error[0] = '\0';
 
-    if (!history || history->count == 0) {
-        snprintf(err, err_size, "还没有可保存的对话");
-        return -1;
-    }
-    if (rv_conv_dir(dir, sizeof(dir)) != 0) {
-        snprintf(err, err_size, "无法创建对话保存目录");
-        return -1;
-    }
-    now = time(NULL);
-    if (!localtime_r(&now, &tm_value) ||
-        strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm_value) == 0 ||
-        strftime(pretty_time, sizeof(pretty_time), "%Y-%m-%d %H:%M:%S",
-                 &tm_value) == 0) {
-        snprintf(err, err_size, "无法生成保存文件名");
-        return -1;
-    }
+    for (;;) {
+        int key;
 
-    for (attempt = 0; attempt < 1000; attempt++) {
-        int n;
-
-        if (attempt == 0) {
-            n = snprintf(path, sizeof(path), "%s/chat-%s.txt", dir, stamp);
-        } else {
-            n = snprintf(path, sizeof(path), "%s/chat-%s-%d.txt",
-                         dir, stamp, attempt);
+        chat_draw(st, cfg);
+        key = rv_term_read_key();
+        if (key == RV_KEY_RESIZE) {
+            rv_term_clear();
+            continue;
         }
-        if (n < 0 || (size_t)n >= sizeof(path)) {
-            snprintf(err, err_size, "保存路径过长");
+        if (key == RV_KEY_ENTER) {
+            rv_trim(st->name_input);
+            st->name_input_len = strlen(st->name_input);
+            if (rv_conversation_name_check(st->name_input,
+                                           st->name_prompt_error,
+                                           sizeof(st->name_prompt_error)) != 0)
+                continue;
+            if (strlen(st->name_input) >= out_size) {
+                snprintf(st->name_prompt_error, sizeof(st->name_prompt_error),
+                         "对话名称过长");
+                continue;
+            }
+            strcpy(out, st->name_input);
+            st->name_prompt_active = 0;
+            return 0;
+        }
+        if (key == 3 || key == 4 || key == RV_KEY_ESCAPE || key == RV_KEY_EOF) {
+            st->name_prompt_active = 0;
             return -1;
         }
-        fd = open(path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
-        if (fd >= 0)
-            break;
-        if (errno != EEXIST) {
-            snprintf(err, err_size, "无法创建对话文件: %s", strerror(errno));
-            return -1;
+        if (key == RV_KEY_BACKSPACE) {
+            if (st->name_input_len > 0) {
+                st->name_input_len = rv_utf8_prev(st->name_input,
+                                                  st->name_input_len);
+                st->name_input[st->name_input_len] = '\0';
+                st->name_prompt_error[0] = '\0';
+            }
+            continue;
         }
-    }
-    if (fd < 0) {
-        snprintf(err, err_size, "无法创建对话文件");
-        return -1;
-    }
-    (void)fchmod(fd, S_IRUSR | S_IWUSR);
-    fp = fdopen(fd, "w");
-    if (!fp) {
-        close(fd);
-        unlink(path);
-        snprintf(err, err_size, "无法写入对话文件: %s", strerror(errno));
-        return -1;
-    }
-    if (fprintf(fp, "rvorg Agent 对话记录\n模型: %s\n时间: %s\n"
-                    "==============================\n\n",
-                cfg->model, pretty_time) < 0)
-        failed = 1;
-    for (i = 0; i < history->count && !failed; i++) {
-        const RvMessage *message = &history->items[i];
+        if (key == 21) { /* Ctrl+U */
+            st->name_input[0] = '\0';
+            st->name_input_len = 0;
+            st->name_prompt_error[0] = '\0';
+            continue;
+        }
+        if (key == 23) { /* Ctrl+W */
+            size_t pos = st->name_input_len;
 
-        if (strcmp(message->role, "user") == 0) {
-            if (fprintf(fp, "USER: %s\n\n",
-                        message->content ? message->content : "") < 0)
-                failed = 1;
-        } else if (strcmp(message->role, "tool") == 0) {
-            if (fprintf(fp, "TOOL(%s): %s\n\n",
-                        message->tool_name ? message->tool_name : "",
-                        message->content ? message->content : "") < 0)
-                failed = 1;
-        } else if (strcmp(message->role, "assistant") == 0) {
-            size_t j;
-            if (message->content && message->content[0] &&
-                fprintf(fp, "AI: %s\n\n", message->content) < 0)
-                failed = 1;
-            for (j = 0; j < message->tool_call_count && !failed; j++) {
-                char *preview = rv_tool_preview(message->tool_calls[j].name,
-                                                message->tool_calls[j].arguments);
-                if (fprintf(fp, "AI 工具调用: %s\n\n", preview ? preview : "") < 0)
-                    failed = 1;
-                free(preview);
+            while (pos > 0) {
+                size_t q = rv_utf8_prev(st->name_input, pos);
+                if (!isspace((unsigned char)st->name_input[q]))
+                    break;
+                pos = q;
             }
-            if ((!message->content || !message->content[0]) &&
-                message->tool_call_count == 0) {
-                if (fprintf(fp, "AI: \n\n") < 0)
-                    failed = 1;
+            while (pos > 0) {
+                size_t q = rv_utf8_prev(st->name_input, pos);
+                if (isspace((unsigned char)st->name_input[q]))
+                    break;
+                pos = q;
             }
-        } else {
-            if (fprintf(fp, "AI: %s\n\n",
-                        message->content ? message->content : "") < 0)
-                failed = 1;
+            st->name_input[pos] = '\0';
+            st->name_input_len = pos;
+            st->name_prompt_error[0] = '\0';
+            continue;
+        }
+        if ((key >= 32 && key <= 126) || (key >= 128 && key <= 255)) {
+            if (st->name_input_len + 1 < sizeof(st->name_input)) {
+                st->name_input[st->name_input_len++] = (char)key;
+                st->name_input[st->name_input_len] = '\0';
+                st->name_prompt_error[0] = '\0';
+            }
         }
     }
-    if (ferror(fp))
-        failed = 1;
-    if (fclose(fp) != 0)
-        failed = 1;
-    if (failed) {
-        unlink(path);
-        snprintf(err, err_size, "写入对话文件失败");
-        return -1;
-    }
-    if (strlen(path) >= out_path_size) {
-        unlink(path);
-        snprintf(err, err_size, "保存路径过长");
-        return -1;
-    }
-    strcpy(out_path, path);
-    return 0;
 }
 
 static int is_blank(const char *s)
@@ -742,13 +725,19 @@ static void delete_input_word(ChatState *st)
     st->input_len = p;
 }
 
-int rv_run_chat(RvConfig *cfg)
+int rv_run_chat(RvConfig *cfg, RvHistory *initial_history,
+                const char *initial_name)
 {
     ChatState st;
-    char err[RVORG_ERR_MAX];
-    char path[RVORG_PATH_MAX + 160];
 
     memset(&st, 0, sizeof(st));
+    if (initial_history) {
+        st.history = *initial_history;
+        memset(initial_history, 0, sizeof(*initial_history));
+    }
+    if (initial_name)
+        snprintf(st.conversation_name, sizeof(st.conversation_name), "%s",
+                 initial_name);
     st.cache_width = -1;
     st.lines_dirty = 1;
 
@@ -771,24 +760,52 @@ int rv_run_chat(RvConfig *cfg)
         }
         if (key == 3 || key == 4 || key == RV_KEY_EOF)
             break;
-        if (key == 15) { /* Ctrl+O */
-            if (save_conversation(cfg, &st.history, path, sizeof(path),
-                                  err, sizeof(err)) == 0) {
-                set_status(&st, 0, "已保存对话: %s", path);
+        if (key == 15) { /* Ctrl+O 命名保存 */
+            char saved_name[RVORG_CONV_NAME_MAX];
+            char saved_path[RVORG_PATH_MAX + RVORG_CONV_NAME_MAX + 32];
+            char save_error[RVORG_ERR_MAX];
+
+            if (st.history.count == 0) {
+                set_status(&st, 1, "还没有可保存的对话");
+                continue;
+            }
+            if (chat_ask_save_name(&st, cfg, saved_name, sizeof(saved_name)) != 0) {
+                set_status(&st, 0, "已取消保存");
+                continue;
+            }
+            if (rv_conversation_save(saved_name, cfg, &st.history,
+                                     saved_path, sizeof(saved_path),
+                                     save_error, sizeof(save_error)) == 0) {
+                snprintf(st.conversation_name, sizeof(st.conversation_name),
+                         "%s", saved_name);
+                set_status(&st, 0, "已保存: %s", saved_path);
             } else {
-                set_status(&st, 1, "%s", err);
+                set_status(&st, 1, "%s", save_error);
             }
             continue;
         }
         if (key == 5) { /* Ctrl+E 设置 */
             int settings_rc;
+            char loaded_name[RVORG_CONV_NAME_MAX];
 
+            loaded_name[0] = '\0';
             rv_term_leave();
-            settings_rc = rv_run_settings(cfg);
+            settings_rc = rv_run_settings(cfg, &st.history,
+                                          loaded_name, sizeof(loaded_name));
             rv_term_enter();
             rv_term_clear();
-            set_status(&st, 0, "%s",
-                       settings_rc == 0 ? "设置已保存" : "设置已取消");
+            if (settings_rc == 1) {
+                st.lines_dirty = 1;
+                st.scroll = 0;
+                snprintf(st.conversation_name, sizeof(st.conversation_name),
+                         "%s", loaded_name);
+                set_status(&st, 0, "已加载历史对话: %s",
+                           loaded_name[0] ? loaded_name : "未命名");
+            } else if (settings_rc == 0) {
+                set_status(&st, 0, "设置已保存");
+            } else {
+                set_status(&st, 0, "设置已取消");
+            }
             continue;
         }
         if (key == RV_KEY_UP) {

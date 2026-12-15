@@ -47,12 +47,17 @@ static void print_usage(FILE *out)
 int main(int argc, char **argv)
 {
     RvConfig cfg;
+    RvHistory history;
     char err[RVORG_ERR_MAX];
+    char initial_name[RVORG_CONV_NAME_MAX];
     int force_setup = 0;
     int edit_settings = 0;
     int have_config = 0;
+    int have_initial_name = 0;
     int i;
 
+    memset(&history, 0, sizeof(history));
+    memset(initial_name, 0, sizeof(initial_name));
     init_locale();
     for (i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -99,7 +104,21 @@ int main(int argc, char **argv)
             return 1;
         }
     } else if (edit_settings) {
-        (void)rv_run_settings(&cfg);
+        char loaded_name[RVORG_CONV_NAME_MAX];
+        int settings_rc;
+
+        loaded_name[0] = '\0';
+        settings_rc = rv_run_settings(&cfg, &history,
+                                      loaded_name, sizeof(loaded_name));
+        if (settings_rc == 1) {
+            snprintf(initial_name, sizeof(initial_name), "%s", loaded_name);
+            have_initial_name = 1;
+        }
     }
-    return rv_run_chat(&cfg);
+    {
+        int chat_rc = rv_run_chat(&cfg, &history,
+                                  have_initial_name ? initial_name : NULL);
+        rv_history_free(&history);
+        return chat_rc;
+    }
 }

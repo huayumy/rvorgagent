@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RVORG_VERSION "0.2.0"
+#define RVORG_VERSION "0.3.0"
 #define RVORG_NAME "rvorg"
 
 #define RVORG_DATA_DIRNAME ".rvorg"
@@ -22,6 +22,7 @@
 #define RVORG_INPUT_MAX 8192
 #define RVORG_PATH_MAX 4096
 #define RVORG_ERR_MAX 1024
+#define RVORG_CONV_NAME_MAX 256
 
 /* 配置文件在内存中的表示。落盘时会整体加密进 privacy.txt。 */
 typedef struct {
@@ -56,6 +57,16 @@ typedef struct {
     RvToolCall *tool_calls;
     size_t tool_call_count;
 } RvReply;
+
+typedef struct {
+    char *path;
+    char *name;
+    char *model;
+    char *time_text;
+    size_t message_count;
+    long long mtime;
+    int legacy; /* 旧版纯文本对话 */
+} RvConversationEntry;
 
 /* 一帧画面。行数不足时 rv_frame_finish 会自动补空行。 */
 typedef struct {
@@ -117,7 +128,21 @@ void rv_banner_line(int compact, int row, char *out, size_t out_size);
 
 /* init.c */
 int rv_run_setup(RvConfig *cfg);
-int rv_run_settings(RvConfig *cfg);
+int rv_run_settings(RvConfig *cfg, RvHistory *history,
+                    char *loaded_name, size_t loaded_name_size);
+
+/* history.c */
+int rv_conversation_scan(RvConversationEntry **entries, size_t *count,
+                         char *err, size_t err_size);
+void rv_conversation_entries_free(RvConversationEntry *entries, size_t count);
+int rv_conversation_name_check(const char *name, char *err, size_t err_size);
+int rv_conversation_save(const char *name, const RvConfig *cfg,
+                         const RvHistory *history,
+                         char *out_path, size_t out_path_size,
+                         char *err, size_t err_size);
+int rv_conversation_load(const char *path, RvHistory *out,
+                         char *name_out, size_t name_out_size,
+                         char *err, size_t err_size);
 
 /* api.c */
 int rv_api_chat(const RvConfig *cfg, const RvHistory *history,
@@ -138,6 +163,7 @@ char *rv_tool_execute(const char *name, const char *arguments,
                       char *err, size_t err_size);
 
 /* tui.c */
-int rv_run_chat(RvConfig *cfg);
+int rv_run_chat(RvConfig *cfg, RvHistory *initial_history,
+                const char *initial_name);
 
 #endif /* RVORG_H */

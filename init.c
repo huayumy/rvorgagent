@@ -377,6 +377,7 @@ static int settings_menu(const RvConfig *cfg, int initial)
         "修改模型 / 服务商",
         "修改 API 地址",
         "修改 API Key",
+        "加载历史对话",
         "保存并返回",
         "取消"
     };
@@ -446,6 +447,159 @@ static int settings_menu(const RvConfig *cfg, int initial)
     }
 }
 
+
+static int history_menu(const RvConversationEntry *entries, size_t count,
+                        int initial)
+{
+    int selected = initial;
+    int scroll = 0;
+
+    if (count == 0) {
+        for (;;) {
+            RvFrame frame;
+            int compact;
+            int key;
+
+            rv_term_size(&frame.rows, &frame.cols);
+            rv_frame_open(&frame);
+            draw_header(&frame, &compact);
+            rv_frame_line(&frame, "\x1b[1;37m历史对话\x1b[0m");
+            rv_frame_line(&frame, "没有找到历史对话");
+            rv_frame_line(&frame, "");
+            rv_frame_line(&frame, "\x1b[2;37m按 Enter 返回\x1b[0m");
+            rv_frame_finish(&frame);
+            key = rv_term_read_key();
+            if (key == RV_KEY_RESIZE) {
+                rv_term_clear();
+                continue;
+            }
+            if (key == RV_KEY_ENTER || key == 3 || key == 4 ||
+                key == RV_KEY_ESCAPE || key == RV_KEY_EOF)
+                return -1;
+        }
+    }
+
+    if (selected < 0 || selected >= (int)count)
+        selected = 0;
+    for (;;) {
+        RvFrame frame;
+        int compact;
+        int list_visible;
+        int i;
+        char line[2304];
+
+        rv_term_size(&frame.rows, &frame.cols);
+        rv_frame_open(&frame);
+        draw_header(&frame, &compact);
+        snprintf(line, sizeof(line),
+                 "\x1b[1;37m历史对话（%zu 个）\x1b[0m  "
+                 "\x1b[2;37m↑/↓ 选择  Enter 加载  Ctrl+C 返回\x1b[0m",
+                 count);
+        rv_frame_line(&frame, line);
+
+        list_visible = frame.rows - frame.row - 1;
+        if (list_visible < 1)
+            list_visible = 1;
+        if (selected < scroll)
+            scroll = selected;
+        if (selected >= scroll + list_visible)
+            scroll = selected - list_visible + 1;
+        if (scroll > (int)count - list_visible)
+            scroll = (int)count - list_visible;
+        if (scroll < 0)
+            scroll = 0;
+
+        for (i = 0; i < list_visible; i++) {
+            int index = scroll + i;
+            char name[RVORG_CONV_NAME_MAX];
+            char meta[1024];
+            char plain[2048];
+            size_t pos;
+            int n;
+
+            if (index >= (int)count)
+                break;
+            copy_sanitized(name, sizeof(name), entries[index].name);
+            pos = 0;
+            meta[0] = '\0';
+            if (entries[index].time_text && entries[index].time_text[0]) {
+                n = snprintf(meta + pos, sizeof(meta) - pos, "%s",
+                             entries[index].time_text);
+                if (n > 0)
+                    pos += (size_t)n;
+            }
+            if (entries[index].model && entries[index].model[0]) {
+                char model[RVORG_MODEL_MAX];
+
+                copy_sanitized(model, sizeof(model), entries[index].model);
+                if (pos < sizeof(meta))
+                    snprintf(meta + pos, sizeof(meta) - pos, "%s%s",
+                             pos ? " · " : "", model);
+                pos = strlen(meta);
+            }
+            if (entries[index].message_count > 0 && pos < sizeof(meta)) {
+                snprintf(meta + pos, sizeof(meta) - pos, "%s%zu 条",
+                         pos ? " · " : "", entries[index].message_count);
+                pos = strlen(meta);
+            }
+            if (entries[index].legacy && pos < sizeof(meta)) {
+                snprintf(meta + pos, sizeof(meta) - pos, "%s旧格式",
+                         pos ? " · " : "");
+            }
+            snprintf(plain, sizeof(plain), "%s%s%s",
+                     name, meta[0] ? "  " : "", meta);
+            if (index == selected)
+                snprintf(line, sizeof(line), "\x1b[1;36m> %s\x1b[0m", plain);
+            else
+                snprintf(line, sizeof(line), "  %s", plain);
+            rv_frame_line(&frame, line);
+        }
+        rv_frame_line(&frame, "\x1b[2;37m加载会替换当前对话并返回聊天\x1b[0m");
+        rv_frame_finish(&frame);
+
+        {
+            int key = rv_term_read_key();
+            if (key == RV_KEY_RESIZE) {
+                rv_term_clear();
+                continue;
+            }
+            if (key == RV_KEY_UP || key == 'k') {
+                selected = (selected + (int)count - 1) % (int)count;
+                continue;
+            }
+            if (key == RV_KEY_DOWN || key == 'j') {
+                selected = (selected + 1) % (int)count;
+                continue;
+            }
+            if (key == RV_KEY_PAGEUP) {
+                selected -= list_visible;
+                if (selected < 0)
+                    selected = 0;
+                continue;
+            }
+            if (key == RV_KEY_PAGEDOWN) {
+                selected += list_visible;
+                if (selected >= (int)count)
+                    selected = (int)count - 1;
+                continue;
+            }
+            if (key == RV_KEY_HOME) {
+                selected = 0;
+                continue;
+            }
+            if (key == RV_KEY_END) {
+                selected = (int)count - 1;
+                continue;
+            }
+            if (key == RV_KEY_ENTER)
+                return selected;
+            if (key == 3 || key == 4 || key == RV_KEY_ESCAPE ||
+                key == RV_KEY_EOF)
+                return -1;
+        }
+    }
+}
+
 static int edit_model_in_settings(RvConfig *draft)
 {
     int selected;
@@ -499,13 +653,16 @@ static int edit_model_in_settings(RvConfig *draft)
     return 0;
 }
 
-int rv_run_settings(RvConfig *cfg)
+int rv_run_settings(RvConfig *cfg, RvHistory *history,
+                    char *loaded_name, size_t loaded_name_size)
 {
     RvConfig draft = *cfg;
     int selected = 0;
     int rc = -1;
     char err[RVORG_ERR_MAX];
 
+    if (loaded_name && loaded_name_size)
+        loaded_name[0] = '\0';
     rv_term_enter();
     rv_term_clear();
     for (;;) {
@@ -546,7 +703,47 @@ int rv_run_settings(RvConfig *cfg)
             if (temp[0])
                 snprintf(draft.api_key, sizeof(draft.api_key), "%s", temp);
             break;
-        case 3:
+        case 3: {
+            RvConversationEntry *entries = NULL;
+            size_t count = 0;
+            int index;
+
+            if (!history) {
+                show_error_screen("加载失败", "没有可替换的当前对话");
+                continue;
+            }
+            if (rv_conversation_scan(&entries, &count, err, sizeof(err)) != 0) {
+                show_error_screen("加载失败", err);
+                continue;
+            }
+            index = history_menu(entries, count, 0);
+            if (index >= 0) {
+                RvHistory loaded;
+                char name[RVORG_CONV_NAME_MAX];
+
+                memset(&loaded, 0, sizeof(loaded));
+                name[0] = '\0';
+                if (rv_conversation_load(entries[index].path, &loaded,
+                                         name, sizeof(name),
+                                         err, sizeof(err)) != 0) {
+                    show_error_screen("加载失败", err);
+                    rv_history_free(&loaded);
+                    rv_conversation_entries_free(entries, count);
+                    continue;
+                }
+                rv_history_free(history);
+                *history = loaded;
+                if (loaded_name && loaded_name_size)
+                    snprintf(loaded_name, loaded_name_size, "%s",
+                             name[0] ? name : entries[index].name);
+                rv_conversation_entries_free(entries, count);
+                rc = 1;
+                goto done;
+            }
+            rv_conversation_entries_free(entries, count);
+            continue;
+        }
+        case 4:
             if (rv_config_save(&draft, err, sizeof(err)) != 0) {
                 show_error_screen("保存失败", err);
                 continue;
