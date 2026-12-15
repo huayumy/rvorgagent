@@ -1,5 +1,5 @@
 /*
- * api.c - 对话历史与 OpenAI Chat Completions 请求。
+ * api.c - 开放式对话历史、Agent 工具调用与 OpenAI 兼容接口请求。
  */
 #include "rvorg.h"
 
@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "jsonlite.h"
 
@@ -23,6 +24,47 @@ typedef struct {
     size_t cap;
 } Response;
 
+static const char TOOLS_JSON[] =
+    "["
+    "{\"type\":\"function\",\"function\":{"
+    "\"name\":\"run_command\","
+    "\"description\":\"Run a shell command in the current working directory. "
+    "Use this for tests, build commands, git, listing and other shell tasks. "
+    "The command runs non-interactively; its stdout and stderr are returned. "
+    "Default timeout is 30 seconds (maximum 120).\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},"
+    "\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in seconds, 1-120 (default 30)\"}"
+    "},\"required\":[\"command\"]}"
+    "}},"
+    "{\"type\":\"function\",\"function\":{"
+    "\"name\":\"read_file\","
+    "\"description\":\"Read a text file. Lines are numbered. Use start_line and "
+    "line_count to read a portion of a large file.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to read\"},"
+    "\"start_line\":{\"type\":\"integer\",\"description\":\"First line to read, 1-based (default 1)\"},"
+    "\"line_count\":{\"type\":\"integer\",\"description\":\"Maximum number of lines to return (default 200, max 1000)\"}"
+    "},\"required\":[\"path\"]}"
+    "}},"
+    "{\"type\":\"function\",\"function\":{"
+    "\"name\":\"write_file\","
+    "\"description\":\"Create or overwrite a file with the provided content. "
+    "Parent directories are created when needed. The user may be asked to approve this operation.\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Path to the file to write\"},"
+    "\"content\":{\"type\":\"string\",\"description\":\"Complete new content of the file\"}"
+    "},\"required\":[\"path\",\"content\"]}"
+    "}},"
+    "{\"type\":\"function\",\"function\":{"
+    "\"name\":\"list_files\","
+    "\"description\":\"List files and directories in a directory (non-recursive).\","
+    "\"parameters\":{\"type\":\"object\",\"properties\":{"
+    "\"path\":{\"type\":\"string\",\"description\":\"Directory path (default .)\"}"
+    "},\"required\":[]}"
+    "}}"
+    "]";
+
 static void set_error(char **err, const char *fmt, ...)
 {
     char buf[RVORG_ERR_MAX];
@@ -36,33 +78,133 @@ static void set_error(char **err, const char *fmt, ...)
     *err = strdup(buf);
 }
 
-int rv_history_push(RvHistory *h, const char *role, const char *content)
+static void tool_calls_free(RvToolCall *calls, size_t count)
+{
+    size_t i;
+
+    if (!calls)
+        return;
+    for (i = 0; i < count; i++) {
+        free(calls[i].id);
+        free(calls[i].name);
+        free(calls[i].arguments);
+    }
+    free(calls);
+}
+
+static int tool_calls_copy(RvToolCall **dst, const RvToolCall *src, size_t count)
+{
+    RvToolCall *copy;
+    size_t i;
+
+    *dst = NULL;
+    if (count == 0)
+        return 0;
+    copy = calloc(count, sizeof(*copy));
+    if (!copy)
+        return -1;
+    for (i = 0; i < count; i++) {
+        copy[i].id = strdup(src[i].id ? src[i].id : "");
+        copy[i].name = strdup(src[i].name ? src[i].name : "");
+        copy[i].arguments = strdup(src[i].arguments ? src[i].arguments : "{}");
+        if (!copy[i].id || !copy[i].name || !copy[i].arguments) {
+            tool_calls_free(copy, i + 1);
+            return -1;
+        }
+    }
+    *dst = copy;
+    return 0;
+}
+
+static void message_clear(RvMessage *message)
+{
+    free(message->role);
+    free(message->content);
+    free(message->tool_call_id);
+    free(message->tool_name);
+    tool_calls_free(message->tool_calls, message->tool_call_count);
+    memset(message, 0, sizeof(*message));
+}
+
+static RvMessage *history_slot(RvHistory *h)
 {
     RvMessage *grown;
-    char *role_copy;
-    char *content_copy;
+    size_t new_cap;
 
-    if (!h || !role || !content)
-        return -1;
     if (h->count == h->cap) {
-        size_t new_cap = h->cap ? h->cap * 2 : 8;
+        new_cap = h->cap ? h->cap * 2 : 8;
         if (new_cap < h->cap)
-            return -1;
+            return NULL;
         grown = realloc(h->items, new_cap * sizeof(*grown));
         if (!grown)
-            return -1;
+            return NULL;
         h->items = grown;
         h->cap = new_cap;
     }
-    role_copy = strdup(role);
-    content_copy = strdup(content);
-    if (!role_copy || !content_copy) {
-        free(role_copy);
-        free(content_copy);
+    memset(&h->items[h->count], 0, sizeof(h->items[h->count]));
+    return &h->items[h->count];
+}
+
+int rv_history_push(RvHistory *h, const char *role, const char *content)
+{
+    RvMessage *slot;
+
+    if (!h || !role || !content)
+        return -1;
+    slot = history_slot(h);
+    if (!slot)
+        return -1;
+    slot->role = strdup(role);
+    slot->content = strdup(content);
+    if (!slot->role || !slot->content) {
+        message_clear(slot);
         return -1;
     }
-    h->items[h->count].role = role_copy;
-    h->items[h->count].content = content_copy;
+    h->count++;
+    return 0;
+}
+
+int rv_history_push_assistant(RvHistory *h, const char *content,
+                              const RvToolCall *calls, size_t call_count)
+{
+    RvMessage *slot;
+
+    if (!h)
+        return -1;
+    slot = history_slot(h);
+    if (!slot)
+        return -1;
+    slot->role = strdup("assistant");
+    slot->content = strdup(content ? content : "");
+    if (!slot->role || !slot->content ||
+        tool_calls_copy(&slot->tool_calls, calls, call_count) != 0) {
+        message_clear(slot);
+        return -1;
+    }
+    slot->tool_call_count = call_count;
+    h->count++;
+    return 0;
+}
+
+int rv_history_push_tool(RvHistory *h, const char *tool_call_id,
+                         const char *tool_name, const char *content)
+{
+    RvMessage *slot;
+
+    if (!h || !tool_call_id || !content)
+        return -1;
+    slot = history_slot(h);
+    if (!slot)
+        return -1;
+    slot->role = strdup("tool");
+    slot->content = strdup(content);
+    slot->tool_call_id = strdup(tool_call_id);
+    slot->tool_name = strdup(tool_name ? tool_name : "");
+    if (!slot->role || !slot->content || !slot->tool_call_id ||
+        !slot->tool_name) {
+        message_clear(slot);
+        return -1;
+    }
     h->count++;
     return 0;
 }
@@ -72,10 +214,7 @@ void rv_history_pop(RvHistory *h)
     if (!h || h->count == 0)
         return;
     h->count--;
-    free(h->items[h->count].role);
-    free(h->items[h->count].content);
-    h->items[h->count].role = NULL;
-    h->items[h->count].content = NULL;
+    message_clear(&h->items[h->count]);
 }
 
 void rv_history_free(RvHistory *h)
@@ -84,14 +223,21 @@ void rv_history_free(RvHistory *h)
 
     if (!h)
         return;
-    for (i = 0; i < h->count; i++) {
-        free(h->items[i].role);
-        free(h->items[i].content);
-    }
+    for (i = 0; i < h->count; i++)
+        message_clear(&h->items[i]);
     free(h->items);
     h->items = NULL;
     h->count = 0;
     h->cap = 0;
+}
+
+void rv_reply_free(RvReply *reply)
+{
+    if (!reply)
+        return;
+    free(reply->content);
+    tool_calls_free(reply->tool_calls, reply->tool_call_count);
+    memset(reply, 0, sizeof(*reply));
 }
 
 static int sb_reserve(StrBuf *b, size_t extra)
@@ -136,7 +282,7 @@ static int sb_append_char(StrBuf *b, char c)
 
 static int sb_append_json_string(StrBuf *b, const char *s)
 {
-    const unsigned char *p = (const unsigned char *)s;
+    const unsigned char *p = (const unsigned char *)(s ? s : "");
 
     if (sb_append_char(b, '"') != 0)
         return -1;
@@ -177,9 +323,8 @@ static int sb_append_json_string(StrBuf *b, const char *s)
                 snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned int)*p);
                 if (sb_append(b, tmp, 6) != 0)
                     return -1;
-            } else {
-                if (sb_append_char(b, (char)*p) != 0)
-                    return -1;
+            } else if (sb_append_char(b, (char)*p) != 0) {
+                return -1;
             }
             break;
         }
@@ -188,30 +333,99 @@ static int sb_append_json_string(StrBuf *b, const char *s)
     return sb_append_char(b, '"');
 }
 
+static int append_message(StrBuf *request, const RvMessage *message)
+{
+    size_t i;
+
+    if (sb_append(request, ",{\"role\":", 9) != 0 ||
+        sb_append_json_string(request, message->role) != 0)
+        return -1;
+
+    if (strcmp(message->role, "tool") == 0) {
+        if (sb_append(request, ",\"tool_call_id\":", 16) != 0 ||
+            sb_append_json_string(request, message->tool_call_id) != 0 ||
+            sb_append(request, ",\"content\":", 11) != 0 ||
+            sb_append_json_string(request, message->content) != 0 ||
+            sb_append_char(request, '}') != 0)
+            return -1;
+        return 0;
+    }
+
+    if (strcmp(message->role, "assistant") == 0 &&
+        message->tool_call_count > 0) {
+        if (sb_append(request, ",\"content\":", 11) != 0)
+            return -1;
+        if (message->content && message->content[0]) {
+            if (sb_append_json_string(request, message->content) != 0)
+                return -1;
+        } else if (sb_append(request, "null", 4) != 0) {
+            return -1;
+        }
+        if (sb_append(request, ",\"tool_calls\":[", 15) != 0)
+            return -1;
+        for (i = 0; i < message->tool_call_count; i++) {
+            const RvToolCall *call = &message->tool_calls[i];
+            if (i > 0 && sb_append_char(request, ',') != 0)
+                return -1;
+            if (sb_append(request, "{\"id\":", 6) != 0 ||
+                sb_append_json_string(request, call->id) != 0 ||
+                sb_append(request, ",\"type\":\"function\",\"function\":{\"name\":", 38) != 0 ||
+                sb_append_json_string(request, call->name) != 0 ||
+                sb_append(request, ",\"arguments\":", 13) != 0 ||
+                sb_append_json_string(request, call->arguments) != 0 ||
+                sb_append(request, "}}", 2) != 0)
+                return -1;
+        }
+        if (sb_append(request, "]}", 2) != 0)
+            return -1;
+        return 0;
+    }
+
+    if (sb_append(request, ",\"content\":", 11) != 0 ||
+        sb_append_json_string(request, message->content) != 0 ||
+        sb_append_char(request, '}') != 0)
+        return -1;
+    return 0;
+}
+
 static int build_request(const RvConfig *cfg, const RvHistory *history,
                          StrBuf *request)
 {
+    char cwd[RVORG_PATH_MAX];
+    char system_buf[RVORG_PATH_MAX + 1024];
     const char *system_prompt = getenv("RVORG_SYSTEM_PROMPT");
     size_t i;
 
-    if (!system_prompt || !*system_prompt)
-        system_prompt = "You are a helpful AI assistant. Reply in the same language as the user.";
+    if (!getcwd(cwd, sizeof(cwd)))
+        snprintf(cwd, sizeof(cwd), ".");
+    if (system_prompt && *system_prompt) {
+        snprintf(system_buf, sizeof(system_buf), "%s\nCurrent working directory: %s",
+                 system_prompt, cwd);
+    } else {
+        snprintf(system_buf, sizeof(system_buf),
+                 "You are rvorg, a terminal coding agent. You can inspect files, "
+                 "run shell commands and modify files with the provided tools. "
+                 "Use tools when they are needed to complete the user's request. "
+                 "Do not print tool-call JSON to the user. Reply in the same "
+                 "language as the user.\nCurrent working directory: %s", cwd);
+    }
+
     if (sb_append(request, "{\"model\":", 9) != 0 ||
         sb_append_json_string(request, cfg->model) != 0 ||
         sb_append(request, ",\"messages\":[", 13) != 0 ||
         sb_append(request, "{\"role\":\"system\",\"content\":", 27) != 0 ||
-        sb_append_json_string(request, system_prompt) != 0 ||
+        sb_append_json_string(request, system_buf) != 0 ||
         sb_append_char(request, '}') != 0)
         return -1;
     for (i = 0; i < history->count; i++) {
-        if (sb_append(request, ",{\"role\":", 9) != 0 ||
-            sb_append_json_string(request, history->items[i].role) != 0 ||
-            sb_append(request, ",\"content\":", 11) != 0 ||
-            sb_append_json_string(request, history->items[i].content) != 0 ||
-            sb_append_char(request, '}') != 0)
+        if (append_message(request, &history->items[i]) != 0)
             return -1;
     }
-    return sb_append(request, "]}", 2);
+    if (sb_append(request, "],\"tools\":", 10) != 0 ||
+        sb_append(request, TOOLS_JSON, sizeof(TOOLS_JSON) - 1) != 0 ||
+        sb_append_char(request, '}') != 0)
+        return -1;
+    return 0;
 }
 
 static int ends_with(const char *s, const char *suffix)
@@ -354,8 +568,53 @@ static char *extract_content(const Jv *choice)
     return text ? strdup(text) : NULL;
 }
 
+static int extract_tool_calls(const Jv *choice, RvToolCall **out_calls,
+                              size_t *out_count)
+{
+    Jv *message = jv_get(choice, "message");
+    Jv *calls = jv_get(message, "tool_calls");
+    size_t count = jv_length(calls);
+    RvToolCall *result;
+    size_t i;
+
+    *out_calls = NULL;
+    *out_count = 0;
+    if (count == 0)
+        return 0;
+    result = calloc(count, sizeof(*result));
+    if (!result)
+        return -1;
+    for (i = 0; i < count; i++) {
+        Jv *call = jv_at(calls, i);
+        Jv *function = jv_get(call, "function");
+        const char *id = jv_string(jv_get(call, "id"));
+        const char *name = jv_string(jv_get(function, "name"));
+        const char *arguments = jv_string(jv_get(function, "arguments"));
+        char fallback_id[64];
+
+        if (!name || !*name) {
+            tool_calls_free(result, i);
+            return -1;
+        }
+        if (!id || !*id) {
+            snprintf(fallback_id, sizeof(fallback_id), "call_local_%zu", i);
+            id = fallback_id;
+        }
+        result[i].id = strdup(id);
+        result[i].name = strdup(name);
+        result[i].arguments = strdup((arguments && *arguments) ? arguments : "{}");
+        if (!result[i].id || !result[i].name || !result[i].arguments) {
+            tool_calls_free(result, i + 1);
+            return -1;
+        }
+    }
+    *out_calls = result;
+    *out_count = count;
+    return 0;
+}
+
 int rv_api_chat(const RvConfig *cfg, const RvHistory *history,
-                char **reply, char **error)
+                RvReply *reply, char **error)
 {
     static int curl_ready;
     CURL *curl = NULL;
@@ -370,7 +629,7 @@ int rv_api_chat(const RvConfig *cfg, const RvHistory *history,
     CURLcode result;
     int rc = -1;
 
-    *reply = NULL;
+    memset(reply, 0, sizeof(*reply));
     *error = NULL;
     curl_error[0] = '\0';
 
@@ -459,13 +718,19 @@ int rv_api_chat(const RvConfig *cfg, const RvHistory *history,
             set_error(error, "AI 返回内容中没有 choices");
             goto done;
         }
-        content = extract_content(first);
-        if (!content || !*content) {
-            free(content);
-            set_error(error, "AI 没有返回文本内容");
+        if (extract_tool_calls(first, &reply->tool_calls,
+                               &reply->tool_call_count) != 0) {
+            set_error(error, "无法解析工具调用");
             goto done;
         }
-        *reply = content;
+        content = extract_content(first);
+        if (content) {
+            reply->content = content;
+        }
+        if (!reply->content && reply->tool_call_count == 0) {
+            set_error(error, "AI 没有返回文本内容或工具调用");
+            goto done;
+        }
         rc = 0;
     }
 
@@ -477,9 +742,7 @@ done:
         curl_easy_cleanup(curl);
     free(response.data);
     free(request.data);
-    if (rc != 0) {
-        free(*reply);
-        *reply = NULL;
-    }
+    if (rc != 0)
+        rv_reply_free(reply);
     return rc;
 }

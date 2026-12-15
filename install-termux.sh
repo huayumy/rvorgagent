@@ -5,7 +5,7 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd)
-SRC_FILES="main.c create.c term.c banner.c init.c tui.c api.c jsonlite.c"
+SRC_FILES="main.c create.c term.c banner.c init.c tui.c api.c tools.c jsonlite.c"
 HDR_FILES="rvorg.h jsonlite.h"
 
 if [ -z "${PREFIX:-}" ] || [ ! -d "$PREFIX" ]; then

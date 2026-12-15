@@ -33,12 +33,14 @@ static void print_usage(FILE *out)
     fprintf(out,
             "用法: rvorg [选项]\n"
             "\n"
-            "  rvorg            启动对话；首次运行会进入初始化\n"
-            "  rvorg --setup    重新选择模型并填写 API Key\n"
-            "  rvorg --version  显示版本\n"
-            "  rvorg --help     显示帮助\n"
+            "  rvorg             启动 Agent 对话；首次运行会进入初始化\n"
+            "  rvorg --setup     重新初始化（选择模型并填写 API Key）\n"
+            "  rvorg --settings  修改模型 / API 地址 / API Key\n"
+            "  rvorg --version   显示版本\n"
+            "  rvorg --help      显示帮助\n"
             "\n"
-            "对话界面：Enter 发送，Ctrl+O 保存当前对话，Ctrl+C 退出。\n"
+            "对话界面：Enter 发送，Ctrl+O 保存当前对话，Ctrl+E 设置，Ctrl+C 退出。\n"
+            "Agent 可以调用工具执行命令、读写文件；执行命令和写文件前会请求确认。\n"
             "配置保存在 ~/.rvorg/privacy.txt（模型、API 地址和 API Key 均加密）。\n");
 }
 
@@ -47,6 +49,7 @@ int main(int argc, char **argv)
     RvConfig cfg;
     char err[RVORG_ERR_MAX];
     int force_setup = 0;
+    int edit_settings = 0;
     int have_config = 0;
     int i;
 
@@ -63,6 +66,11 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "--setup") == 0 ||
             strcmp(argv[i], "--reconfigure") == 0) {
             force_setup = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--settings") == 0 ||
+            strcmp(argv[i], "--config") == 0) {
+            edit_settings = 1;
             continue;
         }
         fprintf(stderr, "rvorg: 未知选项 %s\n", argv[i]);
@@ -84,10 +92,14 @@ int main(int argc, char **argv)
     }
 
     if (!have_config) {
+        if (edit_settings)
+            fprintf(stderr, "rvorg: 还没有有效配置，先进入初始化\n");
         if (rv_run_setup(&cfg) != 0) {
             fprintf(stderr, "rvorg: 初始化已取消\n");
             return 1;
         }
+    } else if (edit_settings) {
+        (void)rv_run_settings(&cfg);
     }
     return rv_run_chat(&cfg);
 }

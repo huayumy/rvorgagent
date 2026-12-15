@@ -547,3 +547,12 @@ const char *jv_string(const Jv *value)
         return NULL;
     return value->string;
 }
+
+int jv_number(const Jv *value, double *out)
+{
+    if (!value || value->type != JV_NUMBER)
+        return 0;
+    if (out)
+        *out = value->number;
+    return 1;
+}

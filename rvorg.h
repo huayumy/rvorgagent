@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RVORG_VERSION "0.1.0"
+#define RVORG_VERSION "0.2.0"
 #define RVORG_NAME "rvorg"
 
 #define RVORG_DATA_DIRNAME ".rvorg"
@@ -31,8 +31,18 @@ typedef struct {
 } RvConfig;
 
 typedef struct {
-    char *role; /* "user" 或 "assistant" */
+    char *id;
+    char *name;
+    char *arguments; /* JSON 字符串，原样保存 */
+} RvToolCall;
+
+typedef struct {
+    char *role; /* user / assistant / tool / system */
     char *content;
+    char *tool_call_id;
+    char *tool_name; /* 只用于界面显示，不发给接口 */
+    RvToolCall *tool_calls;
+    size_t tool_call_count;
 } RvMessage;
 
 typedef struct {
@@ -40,6 +50,12 @@ typedef struct {
     size_t count;
     size_t cap;
 } RvHistory;
+
+typedef struct {
+    char *content;
+    RvToolCall *tool_calls;
+    size_t tool_call_count;
+} RvReply;
 
 /* 一帧画面。行数不足时 rv_frame_finish 会自动补空行。 */
 typedef struct {
@@ -101,15 +117,27 @@ void rv_banner_line(int compact, int row, char *out, size_t out_size);
 
 /* init.c */
 int rv_run_setup(RvConfig *cfg);
+int rv_run_settings(RvConfig *cfg);
 
 /* api.c */
 int rv_api_chat(const RvConfig *cfg, const RvHistory *history,
-                char **reply, char **error);
+                RvReply *reply, char **error);
 int rv_history_push(RvHistory *h, const char *role, const char *content);
+int rv_history_push_assistant(RvHistory *h, const char *content,
+                              const RvToolCall *calls, size_t call_count);
+int rv_history_push_tool(RvHistory *h, const char *tool_call_id,
+                         const char *tool_name, const char *content);
 void rv_history_pop(RvHistory *h);
 void rv_history_free(RvHistory *h);
+void rv_reply_free(RvReply *reply);
+
+/* tools.c */
+int rv_tool_needs_approval(const char *name);
+char *rv_tool_preview(const char *name, const char *arguments);
+char *rv_tool_execute(const char *name, const char *arguments,
+                      char *err, size_t err_size);
 
 /* tui.c */
-int rv_run_chat(const RvConfig *cfg);
+int rv_run_chat(RvConfig *cfg);
 
 #endif /* RVORG_H */

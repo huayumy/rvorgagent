@@ -21,5 +21,6 @@ Jv *jv_get(const Jv *object, const char *key);
 Jv *jv_at(const Jv *array, size_t index);
 size_t jv_length(const Jv *value);
 const char *jv_string(const Jv *value);
+int jv_number(const Jv *value, double *out);
 
 #endif /* JSONLITE_H */

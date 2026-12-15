@@ -1,15 +1,9 @@
 /*
- * tui.c - 对话界面。
- *
- * 布局：
- *   UNSAFE 字符画
- *   官方频道@UnixRV
- *   对话内容（USER: / AI:）
- *   状态 / 快捷键提示
- *   ────────────────
- *   > 输入框
+ * tui.c - Agent 对话界面。
  *
  * 对话默认只在内存里，按 Ctrl+O 才会把当前内容写入 ~/.rvorg/conversations。
+ * AI 返回工具调用时，会在界面中显示 AI 工具调用 / TOOL 结果，并在执行
+ * 命令和写文件前请求确认。
  */
 #include "rvorg.h"
 
@@ -26,6 +20,7 @@
 
 #define CHAT_CHANNEL_LINE "\x1b[1;36m 官方频道@UnixRV\x1b[0m"
 #define CHAT_PLACEHOLDER "在这里输入文本内容..."
+#define AGENT_MAX_STEPS 12
 
 typedef struct {
     RvHistory history;
@@ -40,6 +35,9 @@ typedef struct {
     size_t line_cap;
     int cache_width;
     int lines_dirty;
+    int confirm_active;
+    char confirm_prompt[512];
+    int auto_approve;
 } ChatState;
 
 static void set_status(ChatState *st, int is_error, const char *fmt, ...)
@@ -200,13 +198,52 @@ static int build_conversation(ChatState *st, int width)
     lines_clear(st);
     for (i = 0; i < st->history.count; i++) {
         const RvMessage *message = &st->history.items[i];
-        const char *prefix;
-
         if (i > 0 && lines_add(st, "") != 0)
             goto fail;
-        prefix = strcmp(message->role, "user") == 0 ? "USER: " : "AI: ";
-        if (add_wrapped_message(st, prefix, message->content, width) != 0)
-            goto fail;
+
+        if (strcmp(message->role, "user") == 0) {
+            if (add_wrapped_message(st, "USER: ",
+                                    message->content ? message->content : "",
+                                    width) != 0)
+                goto fail;
+        } else if (strcmp(message->role, "tool") == 0) {
+            char prefix[256];
+            snprintf(prefix, sizeof(prefix), "TOOL(%s): ",
+                     message->tool_name ? message->tool_name : "");
+            if (add_wrapped_message(st, prefix,
+                                    message->content ? message->content : "",
+                                    width) != 0)
+                goto fail;
+        } else {
+            int printed = 0;
+            size_t j;
+
+            if (message->content && message->content[0]) {
+                if (add_wrapped_message(st, "AI: ", message->content, width) != 0)
+                    goto fail;
+                printed = 1;
+            }
+            for (j = 0; j < message->tool_call_count; j++) {
+                char *preview = rv_tool_preview(message->tool_calls[j].name,
+                                                message->tool_calls[j].arguments);
+                if (!preview) {
+                    preview = strdup("");
+                    if (!preview)
+                        goto fail;
+                }
+                if (add_wrapped_message(st, "AI 工具调用: ", preview, width) != 0) {
+                    free(preview);
+                    goto fail;
+                }
+                free(preview);
+                printed = 1;
+            }
+            if (!printed &&
+                add_wrapped_message(st, "AI: ",
+                                    message->content ? message->content : "",
+                                    width) != 0)
+                goto fail;
+        }
     }
     st->cache_width = width;
     st->lines_dirty = 0;
@@ -255,6 +292,7 @@ static void chat_draw(ChatState *st, const RvConfig *cfg)
     int cursor_col;
     char line[2048];
     char input_line[RVORG_INPUT_MAX + 64];
+    const char *placeholder;
 
     rv_frame_open(&frame);
     compact = rv_banner_compact(frame.cols, frame.rows);
@@ -295,7 +333,14 @@ static void chat_draw(ChatState *st, const RvConfig *cfg)
             rv_frame_line(&frame, "");
     }
 
-    if (st->status[0]) {
+    if (st->confirm_active) {
+        char clean[sizeof(st->confirm_prompt)];
+
+        snprintf(clean, sizeof(clean), "%s", st->confirm_prompt);
+        rv_sanitize(clean);
+        snprintf(line, sizeof(line), "\x1b[1;33m%s\x1b[0m", clean);
+        rv_frame_line(&frame, line);
+    } else if (st->status[0]) {
         char clean[RVORG_ERR_MAX];
 
         snprintf(clean, sizeof(clean), "%s", st->status);
@@ -309,18 +354,68 @@ static void chat_draw(ChatState *st, const RvConfig *cfg)
         snprintf(model, sizeof(model), "%s", cfg->model);
         rv_sanitize(model);
         snprintf(line, sizeof(line),
-                 "\x1b[2;37m模型: %s · Ctrl+O 保存对话 · ↑/↓ 滚动 · Ctrl+C 退出\x1b[0m",
-                 model);
+                 "\x1b[2;37m模型: %s · Agent%s · Ctrl+O 保存 · Ctrl+E 设置 · "
+                 "↑↓ 滚动 · Ctrl+C 退出\x1b[0m",
+                 model, st->auto_approve ? "（自动允许工具）" : "");
         rv_frame_line(&frame, line);
     }
 
     draw_rule(&frame);
     input_row = frame.row + 1;
-    cursor_col = rv_input_line("> ", st->input, 0, CHAT_PLACEHOLDER,
-                               frame.cols, input_line, sizeof(input_line));
+    placeholder = st->confirm_active
+                      ? "y 允许 / n 拒绝 / a 本次会话全部允许"
+                      : CHAT_PLACEHOLDER;
+    cursor_col = rv_input_line("> ",
+                               st->confirm_active ? "" : st->input,
+                               0, placeholder, frame.cols,
+                               input_line, sizeof(input_line));
     rv_frame_line(&frame, input_line);
     rv_frame_finish(&frame);
-    rv_cursor_to(input_row, cursor_col);
+    if (st->confirm_active)
+        rv_hide_cursor();
+    else
+        rv_cursor_to(input_row, cursor_col);
+}
+
+static int chat_confirm_tool(ChatState *st, RvConfig *cfg,
+                             const char *tool_name, const char *arguments)
+{
+    char *preview = rv_tool_preview(tool_name, arguments);
+
+    for (;;) {
+        int key;
+
+        st->confirm_active = 1;
+        snprintf(st->confirm_prompt, sizeof(st->confirm_prompt),
+                 "AI 请求执行工具：%s  是否允许？", preview ? preview : tool_name);
+        chat_draw(st, cfg);
+        key = rv_term_read_key();
+        if (key == RV_KEY_RESIZE) {
+            rv_term_clear();
+            continue;
+        }
+        if (key == 'y' || key == 'Y') {
+            st->confirm_active = 0;
+            free(preview);
+            return 1;
+        }
+        if (key == 'a' || key == 'A') {
+            st->confirm_active = 0;
+            st->auto_approve = 1;
+            free(preview);
+            return 1;
+        }
+        if (key == 'n' || key == 'N' || key == RV_KEY_ESCAPE) {
+            st->confirm_active = 0;
+            free(preview);
+            return 0;
+        }
+        if (key == 3 || key == 4 || key == RV_KEY_EOF) {
+            st->confirm_active = 0;
+            free(preview);
+            return -1;
+        }
+    }
 }
 
 static int save_conversation(const RvConfig *cfg, const RvHistory *history,
@@ -389,15 +484,44 @@ static int save_conversation(const RvConfig *cfg, const RvHistory *history,
         snprintf(err, err_size, "无法写入对话文件: %s", strerror(errno));
         return -1;
     }
-    if (fprintf(fp, "rvorg 对话记录\n模型: %s\n时间: %s\n"
+    if (fprintf(fp, "rvorg Agent 对话记录\n模型: %s\n时间: %s\n"
                     "==============================\n\n",
                 cfg->model, pretty_time) < 0)
         failed = 1;
     for (i = 0; i < history->count && !failed; i++) {
-        const char *label =
-            strcmp(history->items[i].role, "user") == 0 ? "USER" : "AI";
-        if (fprintf(fp, "%s: %s\n\n", label, history->items[i].content) < 0)
-            failed = 1;
+        const RvMessage *message = &history->items[i];
+
+        if (strcmp(message->role, "user") == 0) {
+            if (fprintf(fp, "USER: %s\n\n",
+                        message->content ? message->content : "") < 0)
+                failed = 1;
+        } else if (strcmp(message->role, "tool") == 0) {
+            if (fprintf(fp, "TOOL(%s): %s\n\n",
+                        message->tool_name ? message->tool_name : "",
+                        message->content ? message->content : "") < 0)
+                failed = 1;
+        } else if (strcmp(message->role, "assistant") == 0) {
+            size_t j;
+            if (message->content && message->content[0] &&
+                fprintf(fp, "AI: %s\n\n", message->content) < 0)
+                failed = 1;
+            for (j = 0; j < message->tool_call_count && !failed; j++) {
+                char *preview = rv_tool_preview(message->tool_calls[j].name,
+                                                message->tool_calls[j].arguments);
+                if (fprintf(fp, "AI 工具调用: %s\n\n", preview ? preview : "") < 0)
+                    failed = 1;
+                free(preview);
+            }
+            if ((!message->content || !message->content[0]) &&
+                message->tool_call_count == 0) {
+                if (fprintf(fp, "AI: \n\n") < 0)
+                    failed = 1;
+            }
+        } else {
+            if (fprintf(fp, "AI: %s\n\n",
+                        message->content ? message->content : "") < 0)
+                failed = 1;
+        }
     }
     if (ferror(fp))
         failed = 1;
@@ -438,11 +562,11 @@ static void restore_input(ChatState *st, const char *text)
     st->input_len = len;
 }
 
-static void submit_message(ChatState *st, const RvConfig *cfg)
+static void submit_message(ChatState *st, RvConfig *cfg)
 {
     char *pending;
-    char *reply = NULL;
-    char *error = NULL;
+    size_t start_count;
+    int step;
 
     if (st->input_len == 0 || is_blank(st->input))
         return;
@@ -451,6 +575,7 @@ static void submit_message(ChatState *st, const RvConfig *cfg)
         set_status(st, 1, "内存不足");
         return;
     }
+    start_count = st->history.count;
     if (rv_history_push(&st->history, "user", pending) != 0) {
         set_status(st, 1, "内存不足");
         free(pending);
@@ -461,36 +586,140 @@ static void submit_message(ChatState *st, const RvConfig *cfg)
     st->input_len = 0;
     st->lines_dirty = 1;
     st->scroll = 0;
-    set_status(st, 0, "AI 正在回复...");
-    chat_draw(st, cfg);
 
-    if (rv_api_chat(cfg, &st->history, &reply, &error) != 0) {
-        rv_history_pop(&st->history);
-        restore_input(st, pending);
+    for (step = 0; step < AGENT_MAX_STEPS; step++) {
+        RvReply reply;
+        char *api_error = NULL;
+        size_t j;
+
+        set_status(st, 0, step == 0 ? "AI 正在思考..." : "AI 正在继续处理...");
+        chat_draw(st, cfg);
+        if (rv_api_chat(cfg, &st->history, &reply, &api_error) != 0) {
+            set_status(st, 1, "%s", api_error ? api_error : "请求失败");
+            free(api_error);
+            if (st->history.count == start_count + 1) {
+                rv_history_pop(&st->history);
+                restore_input(st, pending);
+                st->lines_dirty = 1;
+                st->scroll = 0;
+            }
+            free(pending);
+            return;
+        }
+        if (reply.tool_call_count > 0) {
+            if (rv_history_push_assistant(&st->history,
+                                          reply.content ? reply.content : "",
+                                          reply.tool_calls,
+                                          reply.tool_call_count) != 0) {
+                set_status(st, 1, "内存不足，无法保存 AI 回复");
+                rv_reply_free(&reply);
+                if (st->history.count == start_count + 1) {
+                    rv_history_pop(&st->history);
+                    restore_input(st, pending);
+                    st->lines_dirty = 1;
+                    st->scroll = 0;
+                }
+                free(pending);
+                return;
+            }
+        } else {
+            if (rv_history_push(&st->history, "assistant",
+                                reply.content ? reply.content : "") != 0) {
+                set_status(st, 1, "内存不足，无法保存 AI 回复");
+                rv_reply_free(&reply);
+                if (st->history.count == start_count + 1) {
+                    rv_history_pop(&st->history);
+                    restore_input(st, pending);
+                    st->lines_dirty = 1;
+                    st->scroll = 0;
+                }
+                free(pending);
+                return;
+            }
+        }
         st->lines_dirty = 1;
         st->scroll = 0;
-        set_status(st, 1, "%s", error ? error : "请求失败");
-        free(error);
-        free(pending);
-        return;
+
+        if (reply.tool_call_count == 0) {
+            set_status(st, 0, "");
+            rv_reply_free(&reply);
+            free(pending);
+            return;
+        }
+
+        set_status(st, 0, "AI 请求使用工具...");
+        chat_draw(st, cfg);
+        for (j = 0; j < reply.tool_call_count; j++) {
+            const RvToolCall *call = &reply.tool_calls[j];
+            char *result = NULL;
+            int allowed = 1;
+            int aborted_here = 0;
+
+            if (st->confirm_active) {
+                st->confirm_active = 0;
+            }
+            if (rv_tool_needs_approval(call->name) && !st->auto_approve) {
+                int answer = chat_confirm_tool(st, cfg, call->name, call->arguments);
+                if (answer < 0) {
+                    aborted_here = 1;
+                    allowed = 0;
+                } else if (answer == 0) {
+                    allowed = 0;
+                }
+            }
+            if (allowed) {
+                char tool_err[RVORG_ERR_MAX];
+
+                set_status(st, 0, "正在执行工具: %s...", call->name);
+                chat_draw(st, cfg);
+                result = rv_tool_execute(call->name, call->arguments,
+                                         tool_err, sizeof(tool_err));
+                if (!result)
+                    result = strdup(tool_err[0] ? tool_err : "工具执行失败");
+            } else if (aborted_here) {
+                result = strdup("用户取消了本次 Agent 操作。");
+            } else {
+                result = strdup("用户拒绝执行此工具调用。");
+            }
+            if (!result) {
+                set_status(st, 1, "内存不足");
+                rv_reply_free(&reply);
+                free(pending);
+                return;
+            }
+            if (rv_history_push_tool(&st->history, call->id, call->name,
+                                     result) != 0) {
+                free(result);
+                set_status(st, 1, "内存不足，无法保存工具结果");
+                rv_reply_free(&reply);
+                free(pending);
+                return;
+            }
+            free(result);
+            st->lines_dirty = 1;
+            st->scroll = 0;
+            set_status(st, 0, "工具执行完成");
+            chat_draw(st, cfg);
+            if (aborted_here) {
+                for (j = j + 1; j < reply.tool_call_count; j++) {
+                    if (rv_history_push_tool(&st->history,
+                                             reply.tool_calls[j].id,
+                                             reply.tool_calls[j].name,
+                                             "用户取消了本次 Agent 操作。") != 0)
+                        break;
+                    st->lines_dirty = 1;
+                    st->scroll = 0;
+                }
+                set_status(st, 0, "已取消本次 Agent 操作");
+                rv_reply_free(&reply);
+                free(pending);
+                return;
+            }
+        }
+        rv_reply_free(&reply);
     }
-    if (rv_history_push(&st->history, "assistant", reply) != 0) {
-        rv_history_pop(&st->history);
-        restore_input(st, pending);
-        st->lines_dirty = 1;
-        st->scroll = 0;
-        set_status(st, 1, "内存不足，无法保存回复");
-        free(reply);
-        free(error);
-        free(pending);
-        return;
-    }
-    free(reply);
-    free(error);
+    set_status(st, 1, "Agent 步数达到上限（%d）", AGENT_MAX_STEPS);
     free(pending);
-    st->lines_dirty = 1;
-    st->scroll = 0;
-    set_status(st, 0, "");
 }
 
 static void delete_input_word(ChatState *st)
@@ -513,12 +742,11 @@ static void delete_input_word(ChatState *st)
     st->input_len = p;
 }
 
-int rv_run_chat(const RvConfig *cfg)
+int rv_run_chat(RvConfig *cfg)
 {
     ChatState st;
     char err[RVORG_ERR_MAX];
     char path[RVORG_PATH_MAX + 160];
-    int saved_rc;
 
     memset(&st, 0, sizeof(st));
     st.cache_width = -1;
@@ -550,6 +778,17 @@ int rv_run_chat(const RvConfig *cfg)
             } else {
                 set_status(&st, 1, "%s", err);
             }
+            continue;
+        }
+        if (key == 5) { /* Ctrl+E 设置 */
+            int settings_rc;
+
+            rv_term_leave();
+            settings_rc = rv_run_settings(cfg);
+            rv_term_enter();
+            rv_term_clear();
+            set_status(&st, 0, "%s",
+                       settings_rc == 0 ? "设置已保存" : "设置已取消");
             continue;
         }
         if (key == RV_KEY_UP) {
@@ -612,11 +851,9 @@ int rv_run_chat(const RvConfig *cfg)
         }
     }
 
-    saved_rc = 0;
     rv_term_leave();
     lines_clear(&st);
     free(st.lines);
     rv_history_free(&st.history);
-    (void)saved_rc;
     return 0;
 }

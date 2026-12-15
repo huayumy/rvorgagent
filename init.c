@@ -1,11 +1,5 @@
 /*
- * init.c - 首次运行时的交互式初始化。
- *
- * 流程：
- *   1. UNSAFE 字符画 + unsafe 团队 / 官方频道
- *   2. 方向键选择模型（最后一项为自定义模型）
- *   3. 填写 API Key（自定义模型会先填写模型 ID 和 API 地址）
- *   4. 保存到加密的 privacy.txt，安装完成并自动进入对话
+ * init.c - 初始化、模型/服务商选择以及设置修改。
  */
 #include "rvorg.h"
 
@@ -18,25 +12,45 @@
 
 #define TEAM_LINE "\x1b[1;37m 该软件由unsafe团队制作\x1b[0m"
 #define CHANNEL_LINE "\x1b[1;36m 官方频道请加:@UnixRV\x1b[0m"
-#define MODEL_NOTE "\x1b[2;37m  目前只支持openai\x1b[0m"
+#define MODEL_NOTE "\x1b[2;37m  支持 OpenAI 兼容接口\x1b[0m"
 
 typedef struct {
     const char *label;
-    const char *id;
+    const char *model;
+    const char *base_url;
+    const char *provider;
 } ModelChoice;
 
 static const ModelChoice models[] = {
-    {"GPT-5", "gpt-5"},
-    {"GPT-5 mini", "gpt-5-mini"},
-    {"GPT-4.1", "gpt-4.1"},
-    {"GPT-4.1 mini", "gpt-4.1-mini"},
-    {"GPT-4o", "gpt-4o"},
-    {"GPT-4o mini", "gpt-4o-mini"},
-    {"o4-mini", "o4-mini"},
-    {"自定义模型", NULL}
+    {"OpenAI · GPT-5", "gpt-5", "https://api.openai.com/v1", "OpenAI"},
+    {"OpenAI · GPT-5 mini", "gpt-5-mini", "https://api.openai.com/v1", "OpenAI"},
+    {"OpenAI · GPT-4.1", "gpt-4.1", "https://api.openai.com/v1", "OpenAI"},
+    {"OpenAI · GPT-4.1 mini", "gpt-4.1-mini", "https://api.openai.com/v1", "OpenAI"},
+    {"OpenAI · GPT-4o", "gpt-4o", "https://api.openai.com/v1", "OpenAI"},
+    {"OpenAI · GPT-4o mini", "gpt-4o-mini", "https://api.openai.com/v1", "OpenAI"},
+    {"OpenAI · o4-mini", "o4-mini", "https://api.openai.com/v1", "OpenAI"},
+    {"DeepSeek · deepseek-chat", "deepseek-chat", "https://api.deepseek.com/v1", "DeepSeek"},
+    {"DeepSeek · deepseek-reasoner", "deepseek-reasoner", "https://api.deepseek.com/v1", "DeepSeek"},
+    {"通义千问 · qwen-plus", "qwen-plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", "通义千问"},
+    {"通义千问 · qwen-max", "qwen-max", "https://dashscope.aliyuncs.com/compatible-mode/v1", "通义千问"},
+    {"通义千问 · qwen-turbo", "qwen-turbo", "https://dashscope.aliyuncs.com/compatible-mode/v1", "通义千问"},
+    {"Moonshot · kimi-latest", "kimi-latest", "https://api.moonshot.cn/v1", "Moonshot"},
+    {"Moonshot · moonshot-v1-128k", "moonshot-v1-128k", "https://api.moonshot.cn/v1", "Moonshot"},
+    {"智谱 · glm-4-plus", "glm-4-plus", "https://open.bigmodel.cn/api/paas/v4", "智谱"},
+    {"智谱 · glm-4-flash", "glm-4-flash", "https://open.bigmodel.cn/api/paas/v4", "智谱"},
+    {"自定义模型", NULL, NULL, "自定义"}
 };
 
 #define MODEL_COUNT (sizeof(models) / sizeof(models[0]))
+#define CUSTOM_MODEL_INDEX ((int)MODEL_COUNT - 1)
+
+static void copy_sanitized(char *dst, size_t dst_size, const char *src)
+{
+    if (!dst || dst_size == 0)
+        return;
+    snprintf(dst, dst_size, "%s", src ? src : "");
+    rv_sanitize(dst);
+}
 
 static void draw_header(RvFrame *frame, int *compact)
 {
@@ -66,10 +80,25 @@ static void sleep_ms(long milliseconds)
     }
 }
 
-static int model_menu(int *selected_out)
+static int model_index_for_config(const RvConfig *cfg)
 {
-    int selected = 0;
+    size_t i;
+
+    for (i = 0; i < MODEL_COUNT - 1; i++) {
+        if (strcmp(models[i].model, cfg->model) == 0 &&
+            strcmp(models[i].base_url, cfg->base_url) == 0)
+            return (int)i;
+    }
+    return CUSTOM_MODEL_INDEX;
+}
+
+static int model_menu(int initial, int *selected_out)
+{
+    int selected = initial;
     int scroll = 0;
+
+    if (selected < 0 || selected >= (int)MODEL_COUNT)
+        selected = 0;
 
     for (;;) {
         RvFrame frame;
@@ -82,7 +111,7 @@ static int model_menu(int *selected_out)
         rv_frame_open(&frame);
         draw_header(&frame, &compact);
         rv_frame_line(&frame,
-                      "\x1b[1;37m选择模型\x1b[0m  "
+                      "\x1b[1;37m选择模型 / 服务商\x1b[0m  "
                       "\x1b[2;37m↑/↓ 移动  Enter 确认  Ctrl+C 退出\x1b[0m");
 
         list_visible = frame.rows - frame.row - 1; /* 留一行显示提示 */
@@ -132,7 +161,7 @@ static int model_menu(int *selected_out)
                 continue;
             }
             if (key == RV_KEY_END) {
-                selected = (int)MODEL_COUNT - 1;
+                selected = CUSTOM_MODEL_INDEX;
                 continue;
             }
             if (key == RV_KEY_ENTER) {
@@ -167,15 +196,21 @@ static void delete_previous_word(char *text, size_t *len)
 }
 
 static int input_screen(const char *title, const char *hint,
-                        const char *placeholder, char *out, size_t out_size,
-                        int masked, int allow_empty)
+                        const char *placeholder, const char *initial,
+                        char *out, size_t out_size, int masked,
+                        int allow_empty)
 {
     char error[256] = "";
-    size_t len = 0;
+    size_t len;
 
     if (!out || out_size == 0)
         return -1;
-    out[0] = '\0';
+    if (initial == out) {
+        out[out_size - 1] = '\0';
+    } else {
+        snprintf(out, out_size, "%s", initial ? initial : "");
+    }
+    len = strlen(out);
 
     for (;;) {
         RvFrame frame;
@@ -253,25 +288,25 @@ static int input_screen(const char *title, const char *hint,
     }
 }
 
-static void show_error_screen(const char *message)
+static void show_error_screen(const char *title, const char *message)
 {
     for (;;) {
         RvFrame frame;
         int compact;
         char line[RVORG_ERR_MAX + 64];
+        char clean[RVORG_ERR_MAX];
 
         rv_term_size(&frame.rows, &frame.cols);
         rv_frame_open(&frame);
         draw_header(&frame, &compact);
-        char clean[RVORG_ERR_MAX];
-
         snprintf(clean, sizeof(clean), "%s", message);
         rv_sanitize(clean);
-        rv_frame_line(&frame, "\x1b[1;31m初始化失败\x1b[0m");
+        snprintf(line, sizeof(line), "\x1b[1;31m%s\x1b[0m", title);
+        rv_frame_line(&frame, line);
         snprintf(line, sizeof(line), "\x1b[1;31m%s\x1b[0m", clean);
         rv_frame_line(&frame, line);
         rv_frame_line(&frame, "");
-        rv_frame_line(&frame, "\x1b[2;37m按 Enter 退出\x1b[0m");
+        rv_frame_line(&frame, "\x1b[2;37m按 Enter 继续\x1b[0m");
         rv_frame_finish(&frame);
 
         {
@@ -291,14 +326,20 @@ static void show_success_screen(const RvConfig *cfg)
 {
     RvFrame frame;
     int compact;
-    char line[1024];
+    char line[RVORG_MODEL_MAX + RVORG_URL_MAX + 128];
+    char model[RVORG_MODEL_MAX];
+    char base[RVORG_URL_MAX];
 
+    copy_sanitized(model, sizeof(model), cfg->model);
+    copy_sanitized(base, sizeof(base), cfg->base_url);
     rv_term_size(&frame.rows, &frame.cols);
     rv_frame_open(&frame);
     draw_header(&frame, &compact);
     rv_frame_line(&frame, "\x1b[1;32m安装完成\x1b[0m");
     rv_frame_line(&frame, "\x1b[2;37mAPI 和 API Key 已加密保存到 ~/.rvorg/privacy.txt\x1b[0m");
-    snprintf(line, sizeof(line), "\x1b[2;37m模型: %s\x1b[0m", cfg->model);
+    snprintf(line, sizeof(line), "\x1b[2;37m模型: %s\x1b[0m", model);
+    rv_frame_line(&frame, line);
+    snprintf(line, sizeof(line), "\x1b[2;37mAPI:  %s\x1b[0m", base);
     rv_frame_line(&frame, line);
     rv_frame_line(&frame, "");
     rv_frame_line(&frame, "\x1b[1;36m正在启动 rvorg ...\x1b[0m");
@@ -306,34 +347,251 @@ static void show_success_screen(const RvConfig *cfg)
     sleep_ms(800);
 }
 
+static void show_saved_screen(const RvConfig *cfg)
+{
+    RvFrame frame;
+    int compact;
+    char line[RVORG_MODEL_MAX + RVORG_URL_MAX + 128];
+    char model[RVORG_MODEL_MAX];
+    char base[RVORG_URL_MAX];
+
+    copy_sanitized(model, sizeof(model), cfg->model);
+    copy_sanitized(base, sizeof(base), cfg->base_url);
+    rv_term_size(&frame.rows, &frame.cols);
+    rv_frame_open(&frame);
+    draw_header(&frame, &compact);
+    rv_frame_line(&frame, "\x1b[1;32m设置已保存\x1b[0m");
+    snprintf(line, sizeof(line), "\x1b[2;37m模型: %s\x1b[0m", model);
+    rv_frame_line(&frame, line);
+    snprintf(line, sizeof(line), "\x1b[2;37mAPI:  %s\x1b[0m", base);
+    rv_frame_line(&frame, line);
+    rv_frame_line(&frame, "");
+    rv_frame_line(&frame, "\x1b[1;36m正在返回 rvorg ...\x1b[0m");
+    rv_frame_finish(&frame);
+    sleep_ms(650);
+}
+
+static int settings_menu(const RvConfig *cfg, int initial)
+{
+    static const char *const items[] = {
+        "修改模型 / 服务商",
+        "修改 API 地址",
+        "修改 API Key",
+        "保存并返回",
+        "取消"
+    };
+    int selected = initial;
+    int count = (int)(sizeof(items) / sizeof(items[0]));
+
+    if (selected < 0 || selected >= count)
+        selected = 0;
+    for (;;) {
+        RvFrame frame;
+        int compact;
+        char line[RVORG_MODEL_MAX + RVORG_URL_MAX + 128];
+        char model[RVORG_MODEL_MAX];
+        char base[RVORG_URL_MAX];
+        int i;
+
+        copy_sanitized(model, sizeof(model), cfg->model);
+        copy_sanitized(base, sizeof(base), cfg->base_url);
+        rv_term_size(&frame.rows, &frame.cols);
+        rv_frame_open(&frame);
+        draw_header(&frame, &compact);
+        rv_frame_line(&frame,
+                      "\x1b[1;37m设置\x1b[0m  "
+                      "\x1b[2;37m↑/↓ 移动  Enter 确认  Ctrl+C 取消\x1b[0m");
+        snprintf(line, sizeof(line), "\x1b[2;37m模型: %s\x1b[0m", model);
+        rv_frame_line(&frame, line);
+        snprintf(line, sizeof(line), "\x1b[2;37mAPI:  %s\x1b[0m", base);
+        rv_frame_line(&frame, line);
+        rv_frame_line(&frame, "");
+        for (i = 0; i < count; i++) {
+            if (i == selected)
+                snprintf(line, sizeof(line), "\x1b[1;36m> %s\x1b[0m", items[i]);
+            else
+                snprintf(line, sizeof(line), "  %s", items[i]);
+            rv_frame_line(&frame, line);
+        }
+        rv_frame_finish(&frame);
+
+        {
+            int key = rv_term_read_key();
+            if (key == RV_KEY_RESIZE) {
+                rv_term_clear();
+                continue;
+            }
+            if (key == RV_KEY_UP || key == 'k') {
+                selected = (selected + count - 1) % count;
+                continue;
+            }
+            if (key == RV_KEY_DOWN || key == 'j') {
+                selected = (selected + 1) % count;
+                continue;
+            }
+            if (key == RV_KEY_HOME) {
+                selected = 0;
+                continue;
+            }
+            if (key == RV_KEY_END) {
+                selected = count - 1;
+                continue;
+            }
+            if (key == RV_KEY_ENTER)
+                return selected;
+            if (key == 3 || key == 4 || key == RV_KEY_ESCAPE ||
+                key == RV_KEY_EOF)
+                return -1;
+        }
+    }
+}
+
+static int edit_model_in_settings(RvConfig *draft)
+{
+    int selected;
+    int index = model_index_for_config(draft);
+    char old_base[RVORG_URL_MAX];
+    char new_model[RVORG_MODEL_MAX];
+    char new_base[RVORG_URL_MAX];
+    RvConfig previous = *draft;
+
+    snprintf(old_base, sizeof(old_base), "%s", draft->base_url);
+    if (model_menu(index, &selected) != 0)
+        return -1;
+    if (selected != CUSTOM_MODEL_INDEX) {
+        snprintf(draft->model, sizeof(draft->model), "%s", models[selected].model);
+        snprintf(draft->base_url, sizeof(draft->base_url), "%s",
+                 models[selected].base_url);
+    } else {
+        snprintf(new_model, sizeof(new_model), "%s", draft->model);
+        snprintf(new_base, sizeof(new_base), "%s", draft->base_url);
+        if (input_screen("自定义模型",
+                         "请输入模型 ID，例如 deepseek-chat 或 qwen-plus",
+                         "输入模型 ID", new_model, new_model, sizeof(new_model),
+                         0, 0) != 0)
+            return -1;
+        if (input_screen("API 地址",
+                         "支持 OpenAI 兼容接口（DeepSeek、千问等）",
+                         RVORG_DEFAULT_BASE, new_base, new_base, sizeof(new_base),
+                         0, 1) != 0)
+            return -1;
+        if (!new_base[0])
+            snprintf(new_base, sizeof(new_base), "%s", RVORG_DEFAULT_BASE);
+        snprintf(draft->model, sizeof(draft->model), "%s", new_model);
+        snprintf(draft->base_url, sizeof(draft->base_url), "%s", new_base);
+    }
+
+    if (strcmp(old_base, draft->base_url) != 0) {
+        char temp_key[RVORG_KEY_MAX];
+        char hint[512];
+
+        temp_key[0] = '\0';
+        snprintf(hint, sizeof(hint),
+                 "API 地址已变更；留空保持当前 API Key");
+        if (input_screen("API Key · 新服务商", hint, "留空保持不变",
+                         "", temp_key, sizeof(temp_key), 1, 1) != 0) {
+            *draft = previous;
+            return -1;
+        }
+        if (temp_key[0])
+            snprintf(draft->api_key, sizeof(draft->api_key), "%s", temp_key);
+    }
+    return 0;
+}
+
+int rv_run_settings(RvConfig *cfg)
+{
+    RvConfig draft = *cfg;
+    int selected = 0;
+    int rc = -1;
+    char err[RVORG_ERR_MAX];
+
+    rv_term_enter();
+    rv_term_clear();
+    for (;;) {
+        char temp[RVORG_KEY_MAX];
+        int choice;
+
+        choice = settings_menu(&draft, selected);
+        if (choice < 0)
+            goto done;
+        selected = choice;
+        switch (choice) {
+        case 0:
+            if (edit_model_in_settings(&draft) != 0)
+                continue;
+            break;
+        case 1:
+            snprintf(temp, sizeof(temp), "%s", draft.base_url);
+            if (input_screen("API 地址",
+                             "支持 OpenAI 兼容接口（DeepSeek、千问等）",
+                             "https://api.openai.com/v1", temp, temp, sizeof(temp),
+                             0, 0) != 0)
+                continue;
+            snprintf(draft.base_url, sizeof(draft.base_url), "%s", temp);
+            break;
+        case 2:
+            temp[0] = '\0';
+            {
+                char hint[512];
+                char model[RVORG_MODEL_MAX];
+
+                copy_sanitized(model, sizeof(model), draft.model);
+                snprintf(hint, sizeof(hint),
+                         "模型: %s · 留空保持当前 API Key", model);
+                if (input_screen("API Key", hint, "留空保持不变",
+                                 "", temp, sizeof(temp), 1, 1) != 0)
+                    continue;
+            }
+            if (temp[0])
+                snprintf(draft.api_key, sizeof(draft.api_key), "%s", temp);
+            break;
+        case 3:
+            if (rv_config_save(&draft, err, sizeof(err)) != 0) {
+                show_error_screen("保存失败", err);
+                continue;
+            }
+            *cfg = draft;
+            show_saved_screen(cfg);
+            rc = 0;
+            goto done;
+        default:
+            goto done;
+        }
+    }
+
+done:
+    rv_term_leave();
+    return rc;
+}
+
 int rv_run_setup(RvConfig *cfg)
 {
     int selected;
     int rc = -1;
     char err[RVORG_ERR_MAX];
+    char api_key_title[128];
 
     memset(cfg, 0, sizeof(*cfg));
     rv_term_enter();
     rv_term_clear();
 
-    if (model_menu(&selected) != 0)
+    if (model_menu(0, &selected) != 0)
         goto done;
 
-    if (models[selected].id) {
-        snprintf(cfg->model, sizeof(cfg->model), "%s", models[selected].id);
-        snprintf(cfg->base_url, sizeof(cfg->base_url), "%s", RVORG_DEFAULT_BASE);
+    if (selected != CUSTOM_MODEL_INDEX) {
+        snprintf(cfg->model, sizeof(cfg->model), "%s", models[selected].model);
+        snprintf(cfg->base_url, sizeof(cfg->base_url), "%s",
+                 models[selected].base_url);
     } else {
-        char title[256];
-
         if (input_screen("自定义模型",
-                         "请输入模型 ID，例如 gpt-5 或 ft:...",
-                         "输入模型 ID", cfg->model, sizeof(cfg->model),
+                         "请输入模型 ID，例如 deepseek-chat 或 qwen-plus",
+                         "输入模型 ID", "", cfg->model, sizeof(cfg->model),
                          0, 0) != 0)
             goto done;
-        snprintf(title, sizeof(title), "API 地址（模型: %s）", cfg->model);
-        if (input_screen(title,
-                         "回车使用默认 OpenAI 地址；目前只支持 OpenAI 兼容接口",
-                         RVORG_DEFAULT_BASE, cfg->base_url, sizeof(cfg->base_url),
+        if (input_screen("API 地址",
+                         "支持 OpenAI 兼容接口（DeepSeek、千问等）；回车使用默认地址",
+                         RVORG_DEFAULT_BASE, "", cfg->base_url, sizeof(cfg->base_url),
                          0, 1) != 0)
             goto done;
         if (!cfg->base_url[0])
@@ -342,16 +600,18 @@ int rv_run_setup(RvConfig *cfg)
 
     {
         char hint[512];
+        const char *provider = models[selected].provider;
 
+        snprintf(api_key_title, sizeof(api_key_title), "API Key · %s", provider);
         snprintf(hint, sizeof(hint),
                  "模型: %s · 输入内容会加密保存到 privacy.txt", cfg->model);
-        if (input_screen("API Key", hint, "输入或粘贴 API Key",
-                         cfg->api_key, sizeof(cfg->api_key), 1, 0) != 0)
+        if (input_screen(api_key_title, hint, "输入或粘贴 API Key",
+                         "", cfg->api_key, sizeof(cfg->api_key), 1, 0) != 0)
             goto done;
     }
 
     if (rv_config_save(cfg, err, sizeof(err)) != 0) {
-        show_error_screen(err);
+        show_error_screen("初始化失败", err);
         goto done;
     }
     show_success_screen(cfg);
